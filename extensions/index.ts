@@ -63,10 +63,12 @@ import { registerWindowBinding, clearWindowBinding, isRmuxWindowId } from "./win
 import { workerPipelineCommand } from "./worker-pipeline-v3.mjs";
 import { cleanupDeadWindow, cleanupDeadWindowResult } from "./dead-window-v5.mjs";
 import { startReceiverKeeper } from "./receiver-keeper.mjs";
+import { createWorkerExitGuard, parseWorkerExitGraceMs } from "./worker-exit-guard-v1.mjs";
 
 // ── RMUX integration ──
 const RMUX_SESSION_NAME = "pi-agents";
 const CURRENT_WORKER_TASK_ID = process.env.PI_SUBAGENT_TASK_ID || "";
+const GLOBAL_WORKER_EXIT_GUARD_KEY = "__pi_subagent_worker_exit_guard_v1__";
 let rmuxAvailable: boolean | null = null;
 let rmuxClient: any = null; // command adapter (lazy), no persistent socket
 
@@ -3685,10 +3687,27 @@ export default function (pi: ExtensionAPI) {
         catch (error: any) { if (error.code !== "ENOENT") diagLog(`runtime unregister ERR ${String(error)}`); }
         const cleanupScope = new RmuxCommandScope({ timeoutMs: 3000 });
         try { await clearOwnWindowBinding(cleanupScope); }
-        finally { cleanupScope.close(); }
+        catch (error) { diagLog(`window binding clear ERR ${String(error)}`); }
+        finally {
+            cleanupScope.close();
+            if (CURRENT_WORKER_TASK_ID && event?.reason === "quit") {
+                g[GLOBAL_WORKER_EXIT_GUARD_KEY]?.cancel?.();
+                const guard = createWorkerExitGuard({
+                    taskId: CURRENT_WORKER_TASK_ID,
+                    graceMs: parseWorkerExitGraceMs(),
+                    onTrigger: ({ taskId, graceMs, exitCode, activeHandles }) => {
+                        diagLog(`worker exit guard forced exit task=${taskId} code=${exitCode} after=${graceMs}ms handles=[${activeHandles.join(",")}]`);
+                    },
+                });
+                g[GLOBAL_WORKER_EXIT_GUARD_KEY] = guard;
+                guard.arm(event.reason);
+            }
+        }
     });
 
     pi.on("session_start", async (event, ctx) => {
+        (globalThis as any)[GLOBAL_WORKER_EXIT_GUARD_KEY]?.cancel?.();
+        (globalThis as any)[GLOBAL_WORKER_EXIT_GUARD_KEY] = null;
         if (commandScope.closed) commandScope = new RmuxCommandScope();
         (globalThis as any).__pi_subagent_rmux_scope_v3__ = commandScope;
 		const identity = activeSessionIdentity(ctx);

@@ -141,6 +141,8 @@ Pi >=0.99 与未知/custom host 要求当前 run 的 `agent_settled`；历史 se
 
 RMUX 命令有真实 signal/timeout、私有进程组取消与 pipe 清理；同步发现由有界私有 supervisor 执行（`-N` 不启动 daemon）。退出/切换会话清自己的 monitor 与 timers；reload 保留 legacy monitor、转交新命令 scope，并 fenced 重建 recovery monitor，不停止 live worker。已运行旧代码的未跟踪 SDK 子进程/timer 不能靠新代码追溯清理，受控父代理冷重启是更强边界。
 
+对于 durable worker（`PI_SUBAGENT_TASK_ID`），当 `session_shutdown` 的 `reason === "quit"` 时还会挂载有界、带 `.unref()` 的退出守卫（`worker-exit-guard-v1.mjs`，默认 `15000ms`，可通过 `PI_SUBAGENT_WORKER_EXIT_GRACE_MS` 调整或设为 `0`/`off`/`disabled`/`false` 关闭）。正常 worker 仍零延迟自然退出；若在 `agent_settled` 后被泄漏的 ref 句柄（例如 `WebSocket idle timeout` 后 `undici` 半开 `CLOSING` socket）拉住事件循环，守卫会等待未写完的 stdout `drain`、向 `extension-diag.log` 记录存活句柄并按原退出码正常退出。
+
 这些修复保留既有 canonical-session、lease 与 outbox 架构，不引入官方 `@earendil-works/pi-durable` 依赖，也不新增 durable daemon。
 
 `@pi_session` 只按稳定 window ID + 精确 path + 本人的 `@pi_session_owner` token compare-and-clear；不清别人注册，即便其 path 相同。
