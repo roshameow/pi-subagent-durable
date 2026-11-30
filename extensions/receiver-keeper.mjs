@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { heartbeatWorkerOwnerships, readWorkerOwnershipRegistry } from "./ownership-registry-v2.mjs";
 import { atomicRecoveryWrite } from "./recovery.mjs";
+import { getNodeExecutable } from "./runtime-invocation.mjs";
 
 const alive = pid => { try { process.kill(pid, 0); return Number.isInteger(pid) && pid >= 2; } catch { return false; } };
 // Old notify workers still gate registrationKeys on the registry heartbeat.
@@ -36,7 +37,7 @@ export async function startReceiverKeeper({ ledgerDir, registryPath, seconds = 8
     const nonce = randomUUID();
     const log = fs.openSync(path.join(ledgerDir, ".receiver-keeper.log"), "a", 0o600);
     let child;
-    try { child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--run", ledgerDir, registryPath, nonce, String(seconds)], { detached: true, stdio: ["ignore", log, log] }); }
+    try { child = spawn(getNodeExecutable(), [fileURLToPath(import.meta.url), "--run", ledgerDir, registryPath, nonce, String(seconds)], { detached: true, stdio: ["ignore", log, log] }); }
     finally { fs.closeSync(log); }
     child.unref();
     await new Promise((resolve, reject) => {

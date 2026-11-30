@@ -117,6 +117,16 @@ PI_SUBAGENT_MAX_ACTIVE=20  # machine-wide cap; default 15, hard-clamped to 64
 
 Raising these limits weakens the safety boundary. Prefer explicit main-session orchestration.
 
+### Node and standalone Pi
+
+On a Node-backed Pi installation, workers use the current Node/Pi entry point.
+On standalone Pi, workers use the current Pi binary with only Pi arguments.
+The RMUX supervisor, JSONL filter, and receiver keeper always use Node, not
+standalone Pi. Install Node 22+ on the host and make it visible on Pi's `PATH`;
+set `PI_NODE_EXECUTABLE` to an absolute Node path if launching with a custom
+environment. The generated worker command resolves Node before entering a
+detached RMUX pane, so a stale daemon `PATH` does not select the wrong runtime.
+
 ### Parent upgrade handoff
 
 See the [README upgrade workflow](../README.md#upgrade-the-parent-without-restarting-rmux-workers) for prerequisites, first migration from older code, canonical restart, the bounded legacy receiver keeper, and at-least-once result delivery. Preparation writes a private task ledger under `durable-tasks/` and a ready manifest under `agent-upgrades/<parentSessionId>.json`. Receiver ownership preserves worker identity; controller leases are separate, exact-parent-bound and generation-fenced. Failed preparation does not authorize an upgrade. `session_start` and `/agent:recover` claim only this parent's persisted RMUX tasks; RMUX query errors remain unknown.

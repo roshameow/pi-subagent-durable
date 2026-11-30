@@ -61,6 +61,7 @@ import { RmuxCommandScope } from "./rmux-command-v3.mjs";
 import { currentRunSettled, lifecyclePolicy, MonitorScope } from "./lifecycle-v3.mjs";
 import { registerWindowBinding, clearWindowBinding, isRmuxWindowId } from "./window-binding-v4.mjs";
 import { workerPipelineCommand } from "./worker-pipeline-v3.mjs";
+import { getNodeExecutable, getPiInvocation } from "./runtime-invocation.mjs";
 import { cleanupDeadWindow, cleanupDeadWindowResult } from "./dead-window-v5.mjs";
 import { startReceiverKeeper } from "./receiver-keeper.mjs";
 import { createWorkerExitGuard, parseWorkerExitGraceMs } from "./worker-exit-guard-v1.mjs";
@@ -441,144 +442,9 @@ const COLLAPSED_ITEM_COUNT = 10;
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 };
 
-// ── jsonl 日志处理：message_update 瘦身为增量（防全量快照膨胀），并生成 session 镜像 ──
-// 根因：pi --mode json 会把 session.subscribe 收到的每条 message_update（携带全量累积
-// thinking + toolCall arguments）原样落盘；40586 条 message_update ≈ 99% 的日志体积。
-// 处理：message_update 只保留 { message.role, assistantMessageEvent }（增量 delta），
-// 保住 /agent-live 的实时文本流，同时体积从每条约 8KB 降到 ~100B。
-// 另外把 message_end 实时转换为 pi session 格式（sessions 目录），`pi --export` 可直接导出对话 HTML。
-const JSONL_FILTER_SCRIPT = String.raw`
-const fs = require("fs");
-const crypto = require("crypto");
-const outPath = process.argv[2];       // 过滤后的事件流（agent-logs）
-const sessionPath = process.argv[3];   // session 格式镜像（可 pi --export）
-const cwd = process.argv[4] || ".";
-const parentId = process.argv[5] || ""; // 父会话 id（widget 归属用）
-let parentWritten = false;
-let pending = "";
-let lastParentId = null;
-let lastEntryId = null;
-let sawSession = false;
-let sessionId = "";
-const genId = () => "m_" + crypto.randomBytes(6).toString("hex");
-// 体积控制（agent-logs 只服务 /agent-live 实时文本 + message_end 完成检测/usage，
-// 其余都是重复数据）:
-//   message_update: 只留 text_delta + *_start/_end 骨架，丢 thinking/toolcall 增量流（体积大头）
-//   agent_end: 丢 messages 全量快照
-//   turn_end: 丢 message + toolResults
-//   tool_execution_end/update: 截断 result/args/partialResult
-function truncateStr(s, max) {
-  if (typeof s !== "string" || s.length <= max) return s;
-  return s.slice(0, max) + "…[truncated]";
-}
-function truncateVal(v, max) {
-  if (v === undefined || v === null) return v;
-  if (typeof v === "string") return truncateStr(v, max);
-  if (typeof v === "object") {
-    const json = JSON.stringify(v);
-    if (json.length <= max) return v;
-    return { __truncated__: true, size: json.length, preview: truncateStr(json, max) };
-  }
-  return v;
-}
-function slimAe(ae) {
-  if (!ae) return undefined;
-  const t = ae.type;
-  const keepDelta = t === "text_delta";
-  const keepSkeleton = /_(start|end)$/.test(t || "");
-  if (!keepDelta && !keepSkeleton) return undefined;   // 丢弃整条（thinking/toolcall 增量）
-  const slim = { type: t, contentIndex: ae.contentIndex };
-  if (keepDelta && ae.delta !== undefined) slim.delta = ae.delta;
-  return slim;
-}
-// 实时处理：每收到完整一行就立即处理写入，不攒 buffer（否则要等 pi 退出 stdin EOF 才 flush）
-function handleLine(line) {
-  if (!line.trim()) return;
-  let ev = null;
-  try { ev = JSON.parse(line); } catch {}
-  if (!ev || typeof ev !== "object") { process.stdout.write(line + "\n"); return; }
-  // 1) 事件流日志：只保留消费方需要的事件，其余瘦身/丢弃
-  let out = null;
-  if (ev.type === "message_update") {
-    const ae = slimAe(ev.assistantMessageEvent || {});
-    if (ae) out = JSON.stringify({ type: "message_update", message: { role: ev.message && ev.message.role }, assistantMessageEvent: ae });
-    // ae 为 null → 整条丢弃
-  } else if (ev.type === "turn_end") {
-    out = JSON.stringify({ type: "turn_end" });
-  } else if (ev.type === "agent_end") {
-    const slim = { type: "agent_end" };
-    if (ev.willRetry !== undefined) slim.willRetry = ev.willRetry;
-    out = JSON.stringify(slim);
-  } else if (ev.type === "tool_execution_end") {
-    out = JSON.stringify({ type: "tool_execution_end", toolCallId: ev.toolCallId, toolName: ev.toolName, result: truncateVal(ev.result, 2048), isError: ev.isError });
-  } else if (ev.type === "tool_execution_update") {
-    out = JSON.stringify({ type: "tool_execution_update", toolCallId: ev.toolCallId, toolName: ev.toolName, args: truncateVal(ev.args, 1024), partialResult: truncateVal(ev.partialResult, 1024) });
-  } else if (ev.type === "message_start" && ev.message && ev.message.role === "toolResult") {
-    const content = ev.message.content;
-    if (Array.isArray(content)) {
-      for (const item of content) {
-        if (item && typeof item.text === "string" && item.text.length > 8192) item.text = item.text.slice(0, 8192) + "…[truncated]";
-      }
-    }
-    out = JSON.stringify(ev);
-  } else {
-    out = line;
-  }
-  if (out) process.stdout.write(out + "\n");
-  // 2) session 镜像：只收 session 头 + message_end（含完整最终态）
-  if (ev.type === "session") {
-    sawSession = true;
-    sessionId = ev.id || genId();
-    const header = { type: "session", version: 3, id: sessionId, timestamp: ev.timestamp || new Date().toISOString(), cwd: ev.cwd || cwd };
-    fs.appendFileSync(sessionPath, JSON.stringify(header) + "\n");
-    // 把父会话 id 写进 agent-log（widget 按父会话归属任务）
-    if (parentId && !parentWritten) {
-      parentWritten = true;
-      process.stdout.write(JSON.stringify({ type: "pi_subagent_parent", parentId }) + "\n");
-    }
-    lastParentId = null; lastEntryId = null;
-  }
-  else if (ev.type === "message_end") {
-    const m = ev.message || {};
-    const entry = {
-      type: "message",
-      id: genId(),
-      parentId: lastEntryId,   // 线性链：user → assistant → toolResult → assistant ...
-      timestamp: m.timestamp || ev.timestamp || new Date().toISOString(),
-      message: m,
-    };
-    fs.appendFileSync(sessionPath, JSON.stringify(entry) + "\n");
-    lastEntryId = entry.id;
-  }
-}
-process.stdin.on("data", d => {
-  pending += d.toString("utf8");
-  let nl;
-  while ((nl = pending.indexOf("\n")) >= 0) {
-    const line = pending.slice(0, nl);
-    pending = pending.slice(nl + 1);
-    handleLine(line);
-  }
-});
-process.stdin.on("end", () => {
-  if (pending.trim()) handleLine(pending);
-  pending = "";
-});
-`;
-
+// Use the shipped filter instead of executing a predictable file from /tmp.
 function getJsonlFilterPath(): string {
-	return path.join(os.tmpdir(), "pi-subagent-jsonl-filter.cjs");
-}
-
-function ensureJsonlFilterScript(): void {
-	const p = getJsonlFilterPath();
-	try {
-		if (fs.existsSync(p)) {
-			const cur = fs.readFileSync(p, "utf-8");
-			if (cur === JSONL_FILTER_SCRIPT) return;
-		}
-		fs.writeFileSync(p, JSONL_FILTER_SCRIPT, { encoding: "utf-8", mode: 0o600 });
-	} catch {}
+	return fileURLToPath(new URL("../runtime/jsonl-filter.cjs", import.meta.url));
 }
 
 // subagent 的 session 镜像文件路径（放在 sessions 目录，pi --export 可直接导出）
@@ -915,22 +781,6 @@ async function writePromptToTempFile(agentName: string, prompt: string): Promise
 	return { dir: tmpDir, filePath };
 }
 
-function getPiInvocation(args: string[]): { command: string; args: string[] } {
-	const currentScript = process.argv[1];
-	const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
-	if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
-		return { command: process.execPath, args: [currentScript, ...args] };
-	}
-
-	const execName = path.basename(process.execPath).toLowerCase();
-	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-	if (!isGenericRuntime) {
-		return { command: process.execPath, args };
-	}
-
-	return { command: "pi", args };
-}
-
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
 interface DispatchDefaults {
@@ -1122,13 +972,13 @@ async function runSingleAgent(
 			const winName = makeRmuxWindowName(agentName, taskId);
 			const rmuxTarget = `${RMUX_SESSION_NAME}:${winName}.0`;
 			await rmux.cmd("new-session", "-d", "-s", RMUX_SESSION_NAME, "-n", "base").catch(() => {});
-			ensureJsonlFilterScript();
-			const filterExe = process.execPath;
+			const filterExe = getNodeExecutable();
 			const filterScript = getJsonlFilterPath();
 			const sessionPath = getSubagentSessionPath(taskId, cwd ?? defaultCwd);
 			try { fs.writeFileSync(sessionPath, "", { encoding: "utf-8", mode: 0o600 }); } catch {}
 			const shellQ = (s: string) => s.match(/^[a-zA-Z0-9_./-]+$/) ? s : `'${s.replace(/'/g, "'\\''")}'`;
-			const piCommand = [process.execPath, process.argv[1]!, ...args].map(shellQ).join(" ");
+			const invocation = getPiInvocation(args);
+			const piCommand = [invocation.command, ...invocation.args].map(shellQ).join(" ");
 			const workdir = cwd ?? defaultCwd;
 			// Inject task identity + bounded nesting depth. Explicitly export these
 			// values because the long-lived rmux daemon may not share this process's env.
@@ -2902,7 +2752,8 @@ export default function (pi: ExtensionAPI) {
 
 		// shell 安全地拼接参数，处理空格和引号
 		const shellQuote = (s: string) => s.match(/^[a-zA-Z0-9_./-]+$/) ? s : `'${s.replace(/'/g, "'\\''")}'`;
-		const piCommand = [process.execPath, process.argv[1]!, ...piArgs].map(shellQuote).join(" ");
+		const invocation = getPiInvocation(piArgs);
+		const piCommand = [invocation.command, ...invocation.args].map(shellQuote).join(" ");
 
 		// ── 尝试 RMUX 方式 ──
 		const rmux = await getRmux();
@@ -2917,8 +2768,7 @@ export default function (pi: ExtensionAPI) {
 
 				// 创建新 window 运行 agent；jsonl 落盘前过滤 message_update（防日志膨胀）
 				// 同时生成 session 格式镜像（sessions 目录），供 pi --export 导出对话 HTML
-				ensureJsonlFilterScript();
-				const filterExe = process.execPath;
+				const filterExe = getNodeExecutable();
 				const filterScript = getJsonlFilterPath();
 				const sessionPath = getSubagentSessionPath(taskId, cwd);
 				try { fs.writeFileSync(sessionPath, "", { encoding: "utf-8", mode: 0o600 }); } catch {}
@@ -3052,7 +2902,7 @@ export default function (pi: ExtensionAPI) {
 
 		// ── fallback: spawn 方式 ──
 		fs.appendFileSync(logPath, JSON.stringify({ type: "pi_subagent_launch", mode: "async-spawn" }) + "\n");
-		const proc = spawn(process.execPath, [process.argv[1]!, ...piArgs], {
+		const proc = spawn(invocation.command, invocation.args, {
 			cwd,
 			stdio: ["ignore", "pipe", "pipe"],
 			env: { ...process.env, ...subagentChildEnv(taskId, dispatch.contextWindow) },
