@@ -64,6 +64,7 @@ import { workerPipelineCommand } from "./worker-pipeline-v3.mjs";
 import { getNodeExecutable, getPiInvocation } from "./runtime-invocation.mjs";
 import { cleanupDeadWindow, cleanupDeadWindowResult } from "./dead-window-v5.mjs";
 import { startReceiverKeeper } from "./receiver-keeper.mjs";
+import { stopChild, stopRmuxWorker, workerSnapshot } from "./worker-stop-v1.mjs";
 import { createWorkerExitGuard, parseWorkerExitGraceMs } from "./worker-exit-guard-v1.mjs";
 
 // ── RMUX integration ──
@@ -200,7 +201,7 @@ function discoverLiveTaskIdsFast(): string[] {
 			stdio: ["ignore", "pipe", "ignore"], timeout: 3000,
 		}));
 		for (const line of processes.split("\n")) {
-			const match = /^pi-subagent-(task-[a-z0-9]+-[a-z0-9]+)\b/i.exec(line.trim());
+			const match = /^pi-subagent-(task-[a-z0-9]+-[a-z0-9]+)$/i.exec(line.trim());
 			if (match) ids.add(match[1]);
 		}
 	} catch {}
@@ -1342,6 +1343,8 @@ function retireTaskMemory(taskId: string): void {
  recoveryManagedTaskIds().delete(taskId); _extCache = null;
 }
 
+const stoppingTasks = new Set<string>();
+
 // 主动 kill 一个运行中的任务（rmux 窗口或 spawn 进程），并标记 intentionalKill
 // 使该任务随后的完成回调只清理、不通知主会话
 // 注意：entry 可能来自本进程 asyncTasks（自己 spawn 的），也可能来自
@@ -1353,41 +1356,58 @@ async function killTask(taskId: string, knownEntry?: AsyncTaskEntry): Promise<bo
 	}
 	const entry = knownEntry || asyncTasks.get(taskId) || discoverExternalTasks(true).get(taskId);
 	if (!entry) return false;
-	const durable = readTaskRecords(path.join(getAgentDir(), "durable-tasks"), entry.parentSessionId).find((r: any) => r.taskId === taskId);
-	if (durable && (durable.parentSessionId !== currentSessionId || !upgradeController)) return false;
-	if (durable) { try { upgradeController!.fence(taskId); } catch { return false; } }
+    if (stoppingTasks.has(taskId)) return false;
+    stoppingTasks.add(taskId);
+    const controller = upgradeController;
     const previousIntent = entry.intentionalKill;
-    const fence = () => { if (durable) upgradeController!.fence(taskId); };
-    const guard = (operation: () => any) => durable ? upgradeController!.guarded(taskId, operation) : operation();
-    let killed = false, stoppedPersisted = false;
+    let killed = false, stoppedPersisted = false, temporaryLease = false;
     try {
-        if (entry.useRmux && entry.rmuxTarget) {
-            const rmux = await getRmux(); if (!rmux) return false;
-            const query = await rmux.cmd("list-panes", "-a", "-F", "#{session_name}:#{window_name}.#{pane_index}|#{window_id}");
-            fence();
-            if (query.returnCode !== 0) return false;
-            const parts = String(query.stdout || "").split("\n").map(line => line.split("|"));
-            const hits = parts.filter(row => row[0] === entry.rmuxTarget);
-            const hit = hits.length === 1 ? hits[0] : undefined;
-            if (!hit || hit.length !== 2 || !isRmuxWindowId(hit[1]) || (durable?.rmuxWindowId && durable.rmuxWindowId !== hit[1])) return false;
-            // Exact task suffix, stable window ID; never broad pkill/task text.
-            if (!entry.rmuxTarget.replace(/\.\d+$/, "").endsWith(taskId)) return false;
-            entry.intentionalKill = true;
-            let operation: Promise<any>;
-            guard(() => { operation = rmux.cmd("kill-window", "-t", hit[1]); });
-            const result = await operation!;
-            fence(); killed = result.returnCode === 0;
-        } else if (entry.proc?.pid && entry.proc.pid !== process.pid) {
-            entry.intentionalKill = true;
-            killed = guard(() => entry.proc.kill("SIGTERM")) === true;
+        // Read the exact ledger, never a parent-filtered search that could
+        // mistake a foreign record for an unmanaged task.
+        const file = taskRecordPath(path.join(getAgentDir(), "durable-tasks"), taskId);
+        let durable;
+        try { durable = JSON.parse(fs.readFileSync(file, "utf8")); }
+        catch (error: any) {
+            if (error.code !== "ENOENT" || entry.recoveryManaged) throw error;
         }
-        if (!killed) { entry.intentionalKill = previousIntent; return false; }
+        if (durable !== undefined) {
+            if (durable?.version !== 1 || durable.taskId !== taskId || durable.mode !== "async-rmux" ||
+                durable.parentSessionId !== currentSessionId || durable.parentSessionPath !== currentSessionFile ||
+                !controller || controller.closed || durable.result || durable.status === "completed" ||
+                (entry.rmuxTarget && entry.rmuxTarget !== durable.rmuxTarget) ||
+                (durable.requireRmuxIdentity && !isRmuxWindowId(durable.rmuxWindowId))) return false;
+            // Recovery deliberately skips stopped records. Temporarily claim
+            // only this parent's stopped orphan; never re-open its outbox.
+            if (durable.status === "stopped" && !controller.leases.has(taskId)) {
+                controller.claim(durable);
+                temporaryLease = true;
+            }
+            controller.fence(taskId);
+        }
+        const guard = (operation: () => any) => durable ? controller!.guarded(taskId, operation) : operation();
+        entry.intentionalKill = true;
+        if (entry.useRmux || durable) {
+            const rmux = await getRmux();
+            if (!rmux) throw new Error("RMUX unavailable");
+            await stopRmuxWorker({
+                taskId, target: durable?.rmuxTarget || entry.rmuxTarget,
+                windowId: durable?.rmuxWindowId, startTime: durable ? durable.startTime : entry.startTime,
+                allowOrphan: Boolean(durable?.ownershipToken && durable.parentSessionId === entry.parentSessionId),
+                orphanOnly: !entry.useRmux || durable?.status === "stopped",
+                command: (...args: string[]) => rmux.cmd(...args), guard,
+            });
+        } else {
+            // Only the actual ChildProcess is authoritative; discovery's
+            // synthetic proc has neither a PID nor a kill method.
+            await stopChild(entry.proc);
+        }
+        killed = true;
         // A confirmed kill gets a durable stopped obligation BEFORE registry
         // cleanup. If that write/cleanup fails, keep local credentials and retry
         // conservatively through ghost reconciliation; never manufacture a result.
         if (durable) guard(() => {
             durable.status = "stopped";
-            atomicRecoveryWrite(taskRecordPath(path.join(getAgentDir(), "durable-tasks"), taskId), durable);
+            atomicRecoveryWrite(file, durable);
             stoppedPersisted = true;
         });
         // Cleanup only AFTER confirmed successful kill, under the same fence.
@@ -1395,7 +1415,7 @@ async function killTask(taskId: string, knownEntry?: AsyncTaskEntry): Promise<bo
             const token = durable?.ownershipToken || workerOwnerships().get(taskId);
             if (token) unregisterWorkerOwnership(getWorkerRegistryPath(), taskId, token);
         });
-        if (durable) upgradeController!.stopTask(taskId);
+        if (durable) controller!.stopTask(taskId);
         retireTaskMemory(taskId);
         diagLog(`kill ok ${taskId}`);
         return true;
@@ -1405,11 +1425,15 @@ async function killTask(taskId: string, knownEntry?: AsyncTaskEntry): Promise<bo
         if (killed && stoppedPersisted) {
             // Don't discard the ownership-map/task entry: it is the authenticated
             // retry obligation, not proof of liveness. Stop result monitoring only.
-            try { upgradeController?.stopTask(taskId); } catch (e) { diagLog(`stop retirement pending ${taskId}: ${String(e)}`); }
+            try { controller?.stopTask(taskId); } catch (e) { diagLog(`stop retirement pending ${taskId}: ${String(e)}`); }
             try { monitors.retire(taskId); } catch (e) { diagLog(`stop monitor retirement pending ${taskId}: ${String(e)}`); }
             return true;
         }
         return false;
+    } finally {
+        stoppingTasks.delete(taskId);
+        _extCache = null;
+        if (temporaryLease) controller!.forget(taskId);
     }
 }
 
@@ -1420,7 +1444,7 @@ function signalFallbackProcesses(taskIds?: Set<string>): number {
 			stdio: ["ignore", "pipe", "ignore"], timeout: 3000,
 		}));
 		for (const line of processes.split("\n")) {
-			const match = /^\s*(\d+)\s+pi-subagent-(task-[a-z0-9]+-[a-z0-9]+)\b/i.exec(line);
+			const match = /^\s*(\d+)\s+pi-subagent-(task-[a-z0-9]+-[a-z0-9]+)\s*$/i.exec(line);
 			if (!match || (taskIds && taskIds.size > 0 && !taskIds.has(match[2]))) continue;
 			const pid = Number(match[1]);
 			if (!Number.isInteger(pid) || pid < 2 || pid === process.pid) continue;
@@ -1528,8 +1552,11 @@ function discoverExternalTasks(force = false): Map<string, AsyncTaskEntry> {
 			.map((pane) => [pane.taskId, pane.windowName]),
 	);
 	// 非 rmux 路径:进程存活
-	let psOut = "";
-	try { psOut = String(execSync("ps -axo command", { stdio: ["ignore", "pipe", "ignore"], timeout: 3000 })); } catch {}
+	const processTitles = new Set<string>();
+	try {
+		const ps = String(execFileSync("ps", ["-ww", "-axo", "command="], { timeout: 3000, maxBuffer: 16 * 1024 * 1024 }));
+		for (const line of ps.split("\n")) if (line.trim().startsWith("pi-subagent-")) processTitles.add(line.trim());
+	} catch {}
 	for (const name of names) {
 		if (!name.startsWith("task-") || !name.endsWith(".jsonl")) continue;
 		// 保留 task- 前缀:genTaskId() 生成的 taskId 就是带前缀的,
@@ -1540,7 +1567,7 @@ function discoverExternalTasks(force = false): Map<string, AsyncTaskEntry> {
 		// 每轮全量 readFileSync 是 CPU 大头(实测单次 496ms/pi/3s)。
 		// 只有活着的任务才需要读文件(通常 0-3 个)。
 		const winName = liveRmuxTasks.get(taskId);
-		const alive = winName ? true : psOut.includes(`pi-subagent-${taskId}`);
+		const alive = winName ? true : processTitles.has(`pi-subagent-${taskId}`);
 		if (!alive) continue;
 		const logPath = path.join(dir, name);
 		let raw = "";
@@ -1557,11 +1584,13 @@ function discoverExternalTasks(force = false): Map<string, AsyncTaskEntry> {
 		let childSessionId = "";
 		let parentSessionId = "";
 		let parentTaskId = "";
+		let startTime = NaN;
 		for (const line of lines.slice(0, 80)) {
 			try {
 				const event = JSON.parse(line);
 				if (event.type === "pi_subagent_task") {
 					agent = String(event.agent || agent);
+					if (event.taskId === taskId) startTime = Date.parse(event.timestamp);
 					task = String(event.task || task);
 					cwd = String(event.cwd || cwd);
 				} else if (event.type === "session" && !childSessionId) {
@@ -1579,8 +1608,9 @@ function discoverExternalTasks(force = false): Map<string, AsyncTaskEntry> {
 			const match = /^([\w-]+)-task-/.exec(winName);
 			if (match) agent = match[1];
 		}
-		let startTime = now;
-		try { startTime = fs.statSync(logPath).mtimeMs; } catch {}
+		if (!Number.isFinite(startTime)) {
+			try { startTime = fs.statSync(logPath).birthtimeMs; } catch { startTime = 0; }
+		}
 		out.set(taskId, {
 			agent,
 			task: task.slice(0, 300),
@@ -1615,7 +1645,7 @@ function renderSubagentWidget(u: any) {
 		if (!all.has(id) && e.parentSessionId === currentSessionId) all.set(id, e);
 	}
 	for (const [id, t] of all) {
-		const alive = t.useRmux ? Boolean(t.rmuxTarget) : (t.proc && !t.proc.killed && t.proc.exitCode === null);
+		const alive = t.useRmux ? Boolean(t.rmuxTarget) : (t.proc && t.proc.signalCode == null && t.proc.exitCode === null);
 		if (!alive) { done++; continue; }
 		running++;
 		const summary = (t.task || "").length > 70 ? t.task.slice(0, 70) + "…" : t.task;
@@ -1640,7 +1670,7 @@ function findRunningTasks(
 		if (!all.has(id)) all.set(id, e);
 	}
 	for (const [id, entry] of all) {
-		const alive = entry.useRmux ? Boolean(entry.rmuxTarget) : (entry.proc && !entry.proc.killed && entry.proc.exitCode === null);
+		const alive = entry.useRmux ? Boolean(entry.rmuxTarget) : (entry.proc && entry.proc.signalCode == null && entry.proc.exitCode === null);
 		if (!alive) continue;
 		if (!q && !a && !s) { out.push({ taskId: id, entry }); continue; }
 		const mId = q && id.toLowerCase().includes(q);
@@ -1929,7 +1959,17 @@ export default function (pi: ExtensionAPI) {
 		});
 		return new RecoveryController({ ledgerDir: ledgerDir(), controllerRegistryPath: controllerRegistryPath(),
 			parentSessionId: parentId, parentSessionPath: parentPath,
-			probe: async (record: any, options: { signal?: AbortSignal }) => { const rmux = await getRmux(options); return rmux ? probeRmuxTask((...args: string[]) => rmux.cmd(...args), record) : { state: "unknown", reason: "RMUX unavailable" }; },
+			probe: async (record: any, options: { signal?: AbortSignal }) => {
+                const rmux = await getRmux(options);
+                if (!rmux) return { state: "unknown", reason: "RMUX unavailable" };
+                const result = await probeRmuxTask((...args: string[]) => rmux.cmd(...args), record);
+                // A concurrent stop owns retirement. Never turn a vanished
+                // window into a completion while its worker is still exiting.
+                if (stoppingTasks.has(record.taskId)) return { state: "unknown", reason: "stop pending" };
+                if (result.state === "dead" && workerSnapshot(record.taskId))
+                    return { state: "unknown", reason: "worker still present" };
+                return result;
+            },
             cleanup: async (record: any, fence: () => void, guard: any) => {
                 const rmux = await getRmux(); if (!rmux) throw new Error("RMUX unavailable for cleanup");
                 return cleanupDeadWindowResult((...args: string[]) => rmux.cmd(...args), record, fence, guard, () => guard(() => atomicRecoveryWrite(taskRecordPath(ledgerDir(), record.taskId), record)));
@@ -2008,7 +2048,7 @@ export default function (pi: ExtensionAPI) {
 						if (hit) return { state: hit.dead ? "dead" : "live", rmuxTarget: `${RMUX_SESSION_NAME}:${hit.windowName}.0` };
 						try {
 							const ps = String(execFileSync("ps", ["-axo", "command="], { timeout: 3000 }));
-							return ps.split("\n").some(line => line.trim().startsWith(`pi-subagent-${record.taskId}`)) ? { state: "live" } : { state: "dead" };
+							return ps.split("\n").some(line => line.trim() === `pi-subagent-${record.taskId}`) ? { state: "live" } : { state: "dead" };
 						} catch { return { state: "unknown" }; }
 					} });
 				const keeper = output.records.length ? await startReceiverKeeper({ ledgerDir: ledgerDir(), registryPath: getWorkerRegistryPath() }) : null;
@@ -2072,7 +2112,11 @@ export default function (pi: ExtensionAPI) {
 
 			// ── 检查 async task 状态 ──
 			if (params.taskId) {
-				const entry = asyncTasks.get(params.taskId);
+				let entry = asyncTasks.get(params.taskId);
+                if (!entry && currentSessionId) {
+                    const external = discoverExternalTasks(true).get(params.taskId);
+                    if (external?.parentSessionId === currentSessionId) entry = external;
+                }
 				if (!entry) return {
 					content: [{ type: "text", text: `Task "${params.taskId}" not found or already completed.` }],
 					details: makeDetails("single")([]),
@@ -2080,17 +2124,23 @@ export default function (pi: ExtensionAPI) {
 				let alive = false;
 				let extraLine = "";
 				if (entry.useRmux) {
-					// RMUX 方式：检查 pane
-					try {
-						const rmux = await getRmux();
-						if (rmux && entry.rmuxTarget) {
-							const p = await rmux.cmd("list-panes", "-t", entry.rmuxTarget);
-							alive = p.returnCode === 0 && !(p.stdout?.includes("(dead)") ?? false);
-							extraLine = `\n  Attach: ${entry.rmuxAttachCmd}`;
-						}
-					} catch {}
+                    let state = "unknown";
+                    try {
+                        const rmux = await getRmux();
+                        if (rmux && entry.rmuxTarget) {
+                            const result = await probeRmuxTask((...args: string[]) => rmux.cmd(...args), entry);
+                            state = result.state === "dead" && workerSnapshot(params.taskId) ? "orphan" : result.state;
+                        }
+                    } catch { /* unknown is not completed */ }
+                    if (state === "unknown") return {
+                        content: [{ type: "text", text: `Task "${params.taskId}": unable to confirm worker status.` }],
+                        details: makeDetails("single")([]),
+                    };
+                    alive = state !== "dead";
+                    if (state === "live") extraLine = `\n  Attach: ${entry.rmuxAttachCmd}`;
+                    if (state === "orphan") extraLine = "\n  No live pane; worker process still present.";
 				} else {
-					alive = !entry.proc.killed && entry.proc.exitCode === null;
+					alive = entry.proc.signalCode == null && entry.proc.exitCode === null;
 				}
 				return {
 					content: [{ type: "text", text: (alive
@@ -2812,6 +2862,7 @@ export default function (pi: ExtensionAPI) {
 						if (recoveryManagedTaskIds().has(taskId)) { clearInterval(pollInterval); return; }
 						try {
 							const panes = await rmux.cmd("list-panes", "-t", rmuxTarget);
+							if (stoppingTasks.has(taskId)) return;
 							const isDead = panes.returnCode === 0 && (panes.stdout?.includes("(dead)") ?? false);
 							if (isDead) {
 								clearInterval(pollInterval);
@@ -2958,9 +3009,10 @@ export default function (pi: ExtensionAPI) {
 			renderSubagentWidget(ui || sessionUI);
 		};
 
+		const spawnedEntry = asyncTasks.get(taskId)!;
 		proc.on("close", (code: number | null) => {
 			// 主 agent 主动 kill（reload/stop）：只清理，不解析结果、不通知主会话
-			if (asyncTasks.get(taskId)?.intentionalKill) {
+			if (spawnedEntry.intentionalKill) {
 				cleanupFallback();
 				updateWidget();
 				return;
@@ -3020,7 +3072,7 @@ export default function (pi: ExtensionAPI) {
 		// close 事件异常丢失时兜底清理，活跃进程永不被这个 timer 删除。
 		const orphanCleanup = setTimeout(() => {
 			if (!asyncTasks.has(taskId)) return;
-			if (proc.exitCode !== null || proc.killed) cleanupFallback();
+			if (proc.exitCode !== null || proc.signalCode != null) cleanupFallback();
 			else console.warn(`[subagent] task ${taskId} still active after 60s; retaining it`);
 		}, 60000);
         interval.unref?.();
@@ -3159,7 +3211,7 @@ export default function (pi: ExtensionAPI) {
 				for (const [id, e] of discoverExternalTasks()) {
 					if (!all.has(id)) all.set(id, e);
 				}
-				return Array.from(all.entries()).filter(([_, t]) => !t.proc.killed && t.proc.exitCode === null);
+				return Array.from(all.entries()).filter(([_, t]) => t.proc.signalCode == null && t.proc.exitCode === null);
 			}
 
 			private refresh() {

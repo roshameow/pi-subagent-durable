@@ -50,6 +50,9 @@ Activation is deferred; verified with isolated fixtures, not a live-deployment c
 
 ### Fixed / 修复
 
+- **Verified targeted stop and reload:** the controller now checks worker exit after RMUX window removal, escalates only against the same identified process, and refuses to resume on uncertainty. The original parent can retry a verified orphan even if an older version recorded `stopped`. Local spawn no longer treats signal delivery as exit.
+  **定向停止和重载核验：** 关闭 RMUX 窗口后由控制器确认进程退出，只对复验一致的 worker 升级终止信号；无法确认时拒绝重载。原主会话可定向回收旧版误记为 `stopped` 的孤儿进程。普通 spawn 也不再将信号送达视为进程退出。
+
 - **Bounded post-`quit` worker exit guard:** durable worker processes (`PI_SUBAGENT_TASK_ID`) now arm an `.unref()`'d exit guard (`worker-exit-guard-v1.mjs`) in `session_shutdown` when `reason === "quit"` (default 15s, configurable via `PI_SUBAGENT_WORKER_EXIT_GRACE_MS` or disabled with `0`/`off`). Normal workers still drain naturally without delay, while workers stranded after `agent_settled` by leaked ref'd handles (such as `undici` half-open `CLOSING` WebSocket sockets after `WebSocket idle timeout`) wait for pending stdout drain and then exit cleanly with diagnostics rather than staying stuck until `subagent_reload`.
   **有界的 worker `quit` 后退出保护：** durable worker 进程（`PI_SUBAGENT_TASK_ID`）在 `session_shutdown`（`reason === "quit"`）后挂上带 `.unref()` 的退出守卫（`worker-exit-guard-v1.mjs`，默认 15s，可用 `PI_SUBAGENT_WORKER_EXIT_GRACE_MS` 调整或设为 `0`/`off` 关闭）。正常 worker 仍零延迟自然退出；若因泄漏的 ref 句柄（例如 `WebSocket idle timeout` 后 `undici` 半开 `CLOSING` socket）在 `agent_settled` 后卡住事件循环，会在等待 stdout drain 后记录诊断并正常退出，不再卡到必须 `subagent_reload`。
 

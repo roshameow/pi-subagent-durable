@@ -47,6 +47,8 @@ Pi 会自动安装声明的 `@rmux/sdk` 依赖。macOS 可用 `brew install rmux
 4. 向 `subagent_stop` 传入该 **taskId**，定向停止此任务及其后代。
 5. 向 `subagent_reload` 传入同一 **taskId** 和后续指令，从保存的会话继续。
 
+**如果停止后任务又以 `rmux=no` 出现**，请在原主会话中用完整 task ID 和 `recursive: false` 再次调用 `subagent_stop`。控制器确认进程退出后才报告 `killed` 或继续重载；身份不明或无法确认退出时返回 `kill failed`。详见[定向停止的验证规则](docs/reference.md#verified-stops)。不要用全机停止命令清理单个任务。
+
 [可复现演练](docs/walkthrough.md) 使用本地文件示例，列出了每一步应验证的结果。
 
 ## 升级主代理，不重启 RMUX worker

@@ -96,6 +96,18 @@ Changes to agent definitions are picked up on the next call (no reload needed). 
 /agent:gc                      # remove dead rmux panes only
 ```
 
+## Verified stops
+
+For a targeted `subagent_stop`, and the stop phase of `subagent_reload`, **closing a window or sending a signal is not proof of exit**. Node can block while joining worker threads during shutdown. A timer inside that same worker cannot rescue a blocked event loop.
+
+1. The controller checks the task's parent session, canonical path and lease for durable tasks. For RMUX it checks the exact pane target and window ID, and pins a unique, same-user `pi-subagent-<taskId>` process by PID and OS start time (within 30 seconds of launch). A worker still starting up may not yet have its title; retry instead of guessing.
+2. After confirming window removal, the controller allows 250 ms for normal teardown. If the worker remains, it rechecks identity and sends `SIGTERM`, waits 1.5 s, then, if still present, rechecks before `SIGKILL` and checks again after 1 s. Local spawn uses its own child handle and exit/signal status, not the `killed` flag. These waits are independent of the in-worker `PI_SUBAGENT_WORKER_EXIT_GRACE_MS` setting.
+3. If exit cannot be verified, the targeted stop fails and reload will not start another copy. See `agent-logs/extension-diag.log` for diagnostics. Recovery defers completion while the worker remains, even without its pane.
+
+**Retry an old orphan:** in the original parent session use `subagent_stop` with `{ "taskId": "<full task ID>", "recursive": false }`. Even an old `stopped` record can authorize a targeted retry under a temporary controller lease. This requires the durable launch metadata, a successful RMUX snapshot showing the original window absent, and a matching worker reparented to PID 1. Missing evidence, ambiguous matches, a replacement PID or a conflicting controller block the operation. Session files and task logs are preserved.
+
+This is not an automatic process sweeper. GC never signals workers. Selector-free `subagent_stop` and `/agent:stop-all` remain **machine-wide emergency requests**, not verified per-task stops.
+
 ## Safety limits
 
 Safe defaults prevent a worker-decomposition loop from becoming a process storm:

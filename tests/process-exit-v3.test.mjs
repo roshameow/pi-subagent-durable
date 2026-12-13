@@ -18,6 +18,17 @@ require('node:fs').writeFileSync(process.argv[2],JSON.stringify({leader:process.
 process.on('SIGTERM',()=>{});
 if(process.argv[3]==='exit')setTimeout(()=>process.exit(0),100);else setInterval(()=>{},1000);
 `);
+// The supervisor can exit a scheduling tick before the OS reaps the group.
+// Require ESRCH (not just any error) within a bounded grace period.
+async function assertReaped(pid, mode) {
+  const deadline = Date.now() + 1000;
+  do {
+    try { process.kill(pid, 0); }
+    catch (error) { if (error.code === "ESRCH") return; throw error; }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } while (Date.now() < deadline);
+  assert.fail(`${mode}: owned child/descendant ${pid} survived`);
+}
 const children=[];
 async function run(code, timeout=3000) {
   const child=spawn(process.execPath,["--input-type=module","-e",code],{stdio:["ignore","pipe","pipe"]});children.push(child);
@@ -45,12 +56,12 @@ try {
     `);
     assert.match(output,/shutdown returned/);
     const ids=JSON.parse(fs.readFileSync(marker,"utf8"));
-    for(const pid of Object.values(ids)) assert.throws(()=>process.kill(pid,0),undefined,`${mode}: owned child/descendant ${pid} survived`);
+    for(const pid of Object.values(ids)) await assertReaped(pid, mode);
   }
   const bin=path.join(root,"bin");fs.mkdirSync(bin);const syncMarker=path.join(root,"sync.json");
   fs.writeFileSync(path.join(bin,"rmux"),`#!${process.execPath}\nconst {spawn}=require('node:child_process');const child=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(syncMarker)},JSON.stringify({leader:process.pid,descendant:child.pid}));process.on('SIGTERM',()=>{});setInterval(()=>{},1000);`,{mode:0o700});
   await run(`import {runRmuxSync} from ${JSON.stringify(syncUrl)};process.env.PATH=${JSON.stringify(bin)}+':'+process.env.PATH;const r=runRmuxSync(['fixture'],1000);if(!/timed out/.test(r.stderr))throw Error('sync timeout failed');console.log('sync cancelled');`);
-  for(const pid of Object.values(JSON.parse(fs.readFileSync(syncMarker,'utf8'))))assert.throws(()=>process.kill(pid,0),undefined,"sync supervisor must reap its CLI group");
+  for(const pid of Object.values(JSON.parse(fs.readFileSync(syncMarker,'utf8'))))await assertReaped(pid, "sync supervisor");
   const probeMarker=path.join(root,"probe.json");
   await run(base+`
     import {RecoveryController} from ${JSON.stringify(recoveryUrl)};

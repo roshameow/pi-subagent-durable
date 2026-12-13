@@ -47,6 +47,8 @@ Pi installs the declared `@rmux/sdk` dependency automatically. On macOS, RMUX ca
 4. Use `subagent_stop` with that **taskId** to interrupt this task and its descendants.
 5. Use `subagent_reload` with the same **taskId** and a follow-up prompt to resume the saved session.
 
+**If a worker reappears with `rmux=no` after a stop**, retry `subagent_stop` with its full task ID and `recursive: false` from the original parent session. The controller verifies process exit before reporting `killed` or resuming. An ambiguous identity or failed check returns `kill failed`; see [verified stops](docs/reference.md#verified-stops). Do not use the machine-wide stop to clean up one worker.
+
 See the [reproducible walkthrough](docs/walkthrough.md) for a local-file exercise and what to verify at each step.
 
 ## Upgrade the parent without restarting RMUX workers

@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix='durable-fix-isolated-') as td:
     for name in ('rmux','pi','tmux','pkill','killall'):
         f=bin/name;f.write_text('#!/bin/sh\necho "LIVE CLI FORBIDDEN" >&2\nexit 90\n');f.chmod(0o700)
     f=bin/'npx';f.write_text('#!/bin/sh\n[ "$1" = --no-install ] && shift\n[ "$1" = esbuild ] || exit 90\nshift\nexec "'+str(compiler)+'" "$@"\n');f.chmod(0o700)
-    for directory in ('extensions','tests','scripts'):shutil.copytree(REPO/directory,dest/directory)
+    for directory in ('extensions','tests','scripts','runtime'):shutil.copytree(REPO/directory,dest/directory)
     package=json.loads((REPO/'package.json').read_text())
     package['scripts']['check']=package['scripts']['check'].replace('/tmp/pi-subagent-durable-check',str(root/'bundle'))
     (dest/'package.json').write_text(json.dumps(package))

@@ -37,12 +37,13 @@ for(const [stdout,registered] of [["@7",true],["$7",false]]) {
   if(registered)assert.equal(bindings[0].windowId,"@7");
 }
 // Stop target matching must be unique, two-column, and typed before kill-window.
-const stop=source.slice(source.indexOf('const parts = String(query.stdout'),source.indexOf('// Exact task suffix, stable window ID'));
-const runStop=new Function("query","entry","durable","isRmuxWindowId",stop+"return hit[1];");
-const entry={rmuxTarget:"pi-agents:worker-task-fixture-aaaa.0"};
-assert.equal(runStop({stdout:`${entry.rmuxTarget}|@9`},entry,{rmuxWindowId:"@9"},isRmuxWindowId),"@9");
-for(const stdout of [`${entry.rmuxTarget}|$9`,`${entry.rmuxTarget}|@9\n${entry.rmuxTarget}|@10`,`${entry.rmuxTarget}|@9|extra`,`${entry.rmuxTarget}|@10`])
-  assert.equal(runStop({stdout},entry,{rmuxWindowId:"@9"},isRmuxWindowId),false);
+const {matchWindow}=await import("../extensions/worker-stop-v1.mjs");
+assert.match(source,/await stopRmuxWorker\(/);
+const target="pi-agents:worker-task-fixture-aaaa.0";
+const runStop=stdout=>matchWindow({returnCode:0,stdout},target,"@9");
+assert.equal(runStop(`${target}|@9`),"@9");
+for(const stdout of [`${target}|$9`,`${target}|@9\n${target}|@10`,`${target}|@9|extra`,`${target}|@10`,`${target}|@9\n${target.slice(0,-1)}1|@9`,"other:name.0|@9"])
+  assert.throws(()=>runStop(stdout));
 console.log("OK: actual runtime launch capture, startup binding and stop matching use @window IDs only; $session selectors refused");
 
 const legacyDead=await import("../extensions/dead-window-v4.mjs");

@@ -19,7 +19,7 @@ const peers = {
   "@earendil-works/pi-tui": 'export class Container{};export class Markdown{};export class Spacer{};export class Text{constructor(text){this.text=text}};export const matchesKey=()=>false;',
   "typebox": 'const f=()=>({});export const Type=new Proxy({}, {get:()=>f});',
   "node:fs": `export * from 'node:fs';import fs from 'node:fs';export const renameSync=(from,to)=>{globalThis.__fixtureRuntimeRename?.(from,to);return fs.renameSync(from,to)};`,
-  "node:child_process": `export const spawn=()=>{throw Error('real spawn forbidden')};export const execSync=(cmd)=>{if(cmd==='rmux -V')return 'fixture';if(cmd.includes('ps -o tty'))return 'fixture-tty';if(cmd.startsWith('rmux'))return '';throw Error('unexpected exec '+cmd)};export const execFileSync=(cmd)=>{if(cmd==='ps')return '';if(cmd==='rmux')return '';throw Error('unexpected exec '+cmd)};`,
+  "node:child_process": `export const spawn=()=>{throw Error('real spawn forbidden')};export const execSync=(cmd)=>{if(cmd==='rmux -V')return 'fixture';if(cmd.includes('ps -o tty'))return 'fixture-tty';if(cmd.startsWith('rmux'))return '';throw Error('unexpected exec '+cmd)};export const execFileSync=(cmd)=>{if(cmd==='ps')return globalThis.__fixtureTitles || '';if(cmd==='rmux')return '';throw Error('unexpected exec '+cmd)};`,
 };
 const originalSource = fs.readFileSync("extensions/index.ts", "utf8");
 const source = originalSource.replace(/async function getRmux\([\s\S]*?\n}\nfunction installedLifecyclePolicy/, 'async function getRmux() { return globalThis.__fixtureRmux; }\nfunction installedLifecyclePolicy');
@@ -102,8 +102,16 @@ try {
       if (globalThis.__fixtureRegistryFailure === args[1]) throw Error('fixture registry cleanup failure');
       return realUnregister(...args);
     }`);
+  // Keep the real stop algorithm, substituting only the worker table, signals
+  // and clock. No host PID (including the controller) can be signaled here.
+  const mockStop = path.join(root, "stop-adapter.mjs");
+  fs.writeFileSync(mockStop, `export {stopChild} from ${JSON.stringify(path.resolve("extensions/worker-stop-v1.mjs"))};
+    import {stopRmuxWorker as realStop} from ${JSON.stringify(path.resolve("extensions/worker-stop-v1.mjs"))};
+    export const workerSnapshot = id => globalThis.__fixtureWorkers?.get(id);
+    export const stopRmuxWorker = opts => realStop({...opts, snapshot:workerSnapshot, wait:async()=>{},
+      signal: (pid,sig) => globalThis.__fixtureSignal(pid,sig)});`);
   let bundledSource = replacePeers(source);
-  bundledSource = bundledSource.replace(/"\.\/([^"\n]+)"/g, (_match, name) => JSON.stringify(name === "agents.ts" ? mockAgents : name === "ownership-registry-v3.mjs" ? mockRegistry : (name === "recovery.mjs" || name === "recovery-v2.mjs" || name === "recovery-v3.mjs" || name === "recovery-v4.mjs") ? mockRecovery : path.resolve("extensions", name)));
+  bundledSource = bundledSource.replace(/"\.\/([^"\n]+)"/g, (_match, name) => JSON.stringify(name === "worker-stop-v1.mjs" ? mockStop : name === "agents.ts" ? mockAgents : name === "ownership-registry-v3.mjs" ? mockRegistry : (name === "recovery.mjs" || name === "recovery-v2.mjs" || name === "recovery-v3.mjs" || name === "recovery-v4.mjs") ? mockRecovery : path.resolve("extensions", name)));
   const input = path.join(root, "index.ts"); fs.writeFileSync(input, bundledSource);
   execFileSync("npx", ["--no-install", "esbuild", input, "--bundle", "--platform=node", "--format=esm", `--outfile=${file}`], { stdio: "pipe" });
   const extension = await import(pathToFileURL(file));
@@ -197,16 +205,19 @@ try {
   // Recovery-managed targeted stop must retire all local state only on success.
   const stopId="task-stop-aaaa", stopTarget=`pi-agents:fixture-${stopId}.0`;
   const controller=globalThis.__fixtureControllerOptions;
+  const startTime=Date.now(), signals=[];
+  const workers=globalThis.__fixtureWorkers=new Map([[stopId,{pid:123456,ppid:1,started:startTime}]]);
+  globalThis.__fixtureSignal=(pid,sig)=>{signals.push([pid,sig]);if(state!=="stuck" && sig==="SIGKILL") workers.delete(stopId);};
   const stopLog=path.join(root,"agent-logs",`${stopId}.jsonl`); fs.writeFileSync(stopLog,'{"type":"agent_start"}\n');
   registerWorkerOwnership(registryPath,{taskId:stopId,ownerPid:process.pid,ownerToken:"stop-token",cwd:root,itemKeys:[`worker:${stopId}`]});
-  atomicRecoveryWrite(taskRecordPath(path.join(root,"durable-tasks"),stopId),{version:1,taskId:stopId,mode:"async-rmux",parentSessionId:parentId,parentSessionPath:parentPath,agent:"fixture",cwd:root,rmuxTarget:stopTarget,logPath:stopLog,ownershipToken:"stop-token"});
+  atomicRecoveryWrite(taskRecordPath(path.join(root,"durable-tasks"),stopId),{version:1,taskId:stopId,mode:"async-rmux",parentSessionId:parentId,parentSessionPath:parentPath,agent:"fixture",cwd:root,rmuxTarget:stopTarget,rmuxWindowId:"@90",requireRmuxIdentity:true,startTime,logPath:stopLog,ownershipToken:"stop-token"});
   const originalRmux=globalThis.__fixtureRmux;
   let stopGone = false;
   globalThis.__fixtureRmux={cmd:async(...args)=>{
     if(args[0]==="kill-window") { if (state !== "kill-fail") stopGone = true; return {returnCode:state==="kill-fail"?1:0}; }
     if(args.includes("#{session_name}:#{window_name}.#{pane_index}|#{pane_dead}")) return { returnCode: 0, stdout: stopGone ? "" : `${stopTarget}|0` };
-    if(args.includes("#{session_name}:#{window_name}.#{pane_index}|#{window_id}")) return {returnCode:0,stdout:`${stopTarget}|@90`};
-    const r=await originalRmux.cmd(...args); if(args.includes("#{session_name}:#{window_name}.#{pane_index}|#{pane_dead}|#{pane_dead_status}")) r.stdout+=`\n${stopTarget}|0|`; return r;
+    if(args.includes("#{session_name}:#{window_name}.#{pane_index}|#{window_id}")) return {returnCode:0,stdout:stopGone ? "" : `${stopTarget}|@90`};
+    const r=await originalRmux.cmd(...args); if(!stopGone && args.includes("#{session_name}:#{window_name}.#{pane_index}|#{pane_dead}|#{pane_dead_status}")) r.stdout+=`\n${stopTarget}|0|`; return r;
   }};
   state="live"; await commands.get("agent:recover").handler("",ctx);
   assert.ok(globalThis.__pi_subagent_async_tasks__.has(stopId));
@@ -215,6 +226,18 @@ try {
   assert.ok(globalThis.__pi_subagent_async_tasks__.has(stopId));
   assert.ok(readWorkerOwnershipRegistry(registryPath).workers[stopId]);
   assert.equal(globalThis.__pi_subagent_async_tasks__.get(stopId).intentionalKill,undefined);
+  assert.deepEqual(signals,[],"failed window kill cannot authorize process signals");
+  state="stuck";
+  const stuck=await tools.get("subagent_stop").execute("stop-stuck",{taskId:stopId,recursive:false},null,null,ctx);
+  assert.match(JSON.stringify(stuck),/kill failed/);
+  assert.deepEqual(signals,[[123456,"SIGTERM"],[123456,"SIGKILL"]]);
+  assert.notEqual(JSON.parse(fs.readFileSync(taskRecordPath(path.join(root,"durable-tasks"),stopId))).status,"stopped");
+  assert.ok(readWorkerOwnershipRegistry(registryPath).workers[stopId]);
+  assert.ok(globalThis.__pi_subagent_async_tasks__.has(stopId));
+  const probe=await controller.probe({taskId:stopId,rmuxTarget:stopTarget},{});
+  assert.equal(probe.state,"unknown","a missing window must not generate a false completion");
+  const status=await tools.get("subagent").execute("status",{taskId:stopId},null,null,ctx);
+  assert.match(JSON.stringify(status),/worker process still present/);
   state="live";
   globalThis.__fixtureRegistryFailure = stopId;
   const partialStop = await tools.get("subagent_stop").execute("stop-partial",{taskId:stopId,recursive:false},null,null,ctx);
@@ -231,6 +254,26 @@ try {
   assert.equal(readTaskRecords(path.join(root,"durable-tasks"),parentId).find(r=>r.taskId===stopId).status,"stopped");
   const repeat=await tools.get("subagent_stop").execute("stop-again",{taskId:stopId,recursive:false},null,null,ctx);
   assert.match(JSON.stringify(repeat),/No running|no matched|No matched/i);
+  // Historical false success: stopped ledger + released lease + no pane +
+  // a real title discovered solely via ps. Only the canonical parent can retry.
+  fs.writeFileSync(stopLog,JSON.stringify({type:"pi_subagent_parent",parentId})+"\n");
+  workers.set(stopId,{pid:123456,ppid:1,started:startTime});
+  signals.length=0;
+  globalThis.__fixtureTitles=`sh -c echo pi-subagent-${stopId}\npi-subagent-${stopId}-other\n`;
+  const targeted=()=>tools.get("subagent_stop").execute("orphan",{taskId:stopId,recursive:false},null,null,ctx);
+  assert.match(JSON.stringify(await targeted()),/No running/);
+  globalThis.__fixtureTitles=`pi-subagent-${stopId}   \n`;
+  const stopFile=taskRecordPath(path.join(root,"durable-tasks"),stopId);
+  const stopped=JSON.parse(fs.readFileSync(stopFile));
+  atomicRecoveryWrite(stopFile,{...stopped,parentSessionPath:parentPath+".foreign"});
+  assert.match(JSON.stringify(await targeted()),/kill failed/);
+  assert.deepEqual(signals,[]);
+  atomicRecoveryWrite(stopFile,stopped);
+  assert.match(JSON.stringify(await targeted()),/killed/);
+  assert.deepEqual(signals,[[123456,"SIGTERM"],[123456,"SIGKILL"]]);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(root,"durable-tasks",".controllers.json"))).leases[stopId].releasedAt);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stopFile)),stopped,"retry must not reopen terminal state");
+  delete globalThis.__fixtureTitles; delete globalThis.__fixtureSignal; delete globalThis.__fixtureWorkers;
   globalThis.__fixtureRmux=originalRmux;
   state = "unknown"; await commands.get("agent:recover").handler("",ctx); assert.equal(sent.length,0);
   state = "dead"; await commands.get("agent:recover").handler("",ctx); assert.equal(sent.length,1);
